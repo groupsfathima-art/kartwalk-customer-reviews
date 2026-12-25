@@ -21,7 +21,7 @@ const pool = process.env.DATABASE_URL
 
 const PORT = process.env.PORT || 10000;
 
-const SHOP = process.env.SHOPIFY_SHOP_DOMAIN;
+const SHOP = '93ce53.myshopify.com';
 const TOKEN = process.env.SHOPIFY_ADMIN_ACCESS_TOKEN;
 const SECRET = process.env.SHOPIFY_API_SECRET;
 const API_VERSION = process.env.SHOPIFY_API_VERSION || "2026-07";
@@ -338,7 +338,7 @@ function customerId(req) {
 
 let cachedToken, expiry = 0;
 async function accessToken(){
-  if (SHOP !== '93ce53.myshopify.com') throw Error('Check KartWalk shop domain');
+
   if(TOKEN) return TOKEN;
   if(cachedToken && Date.now()<expiry) return cachedToken;
   if(!SECRET || !process.env.SHOPIFY_API_KEY) throw Error('Missing app credentials');
