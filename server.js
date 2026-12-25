@@ -2,7 +2,7 @@ import express from "express";
 import crypto from "crypto";
 import multer from "multer";
 import pg from "pg";
-import { v2 as cloudinary } from "cloudinary";
+
 
 const app = express();
 const upload = multer({
@@ -54,16 +54,6 @@ const PLAN_NAMES = {
 
 const FREE_LIMIT = 5;
 
-/* =========================================================
-   CLOUDINARY
-========================================================= */
-
-cloudinary.config({
-  cloud_name: process.env.CLOUDINARY_CLOUD_NAME,
-  api_key: process.env.CLOUDINARY_API_KEY,
-  api_secret: process.env.CLOUDINARY_API_SECRET,
-  secure: true
-});
 
 /* =========================================================
    RAZORPAY WEBHOOK
@@ -212,6 +202,14 @@ async function init() {
     )
   `);
 
+
+  await pool.query(`
+    ALTER TABLE reviews ADD COLUMN IF NOT EXISTS rejected_at TIMESTAMPTZ,
+      ADD COLUMN IF NOT EXISTS delivery_time TIMESTAMPTZ;
+    CREATE TABLE IF NOT EXISTS kw_review_media(
+      key TEXT PRIMARY KEY, review_id BIGINT REFERENCES reviews(id) ON DELETE CASCADE,
+      mime TEXT NOT NULL, payload BYTEA NOT NULL
+    )`);
   /* Free weekly usage */
 
   await pool.query(`
@@ -258,7 +256,7 @@ async function init() {
   `);
 }
 
-init().catch(console.error);
+const reviewReady=init().then(()=>true).catch(()=>{console.error("Review initialization failed");return false});
 
 /* =========================================================
    SHOPIFY APP PROXY
@@ -326,8 +324,23 @@ function customerId(req) {
    SHOPIFY GRAPHQL
 ========================================================= */
 
+let cachedToken, expiry = 0;
+async function accessToken(){
+  if (SHOP !== '93ce53.myshopify.com') throw Error('Check KartWalk shop domain');
+  if(TOKEN) return TOKEN;
+  if(cachedToken && Date.now()<expiry) return cachedToken;
+  if(!SECRET || !process.env.SHOPIFY_API_KEY) throw Error('Missing app credentials');
+  const response=await fetch('https://'+SHOP+'/admin/oauth/access_token',{
+    method:'POST',redirect:'error',body:new URLSearchParams({
+      grant_type:'client_credentials',client_id:process.env.SHOPIFY_API_KEY,client_secret:SECRET
+    })});
+  const data=await response.json();
+  if(!response.ok||!data.access_token) throw Error('Shopify app authorization failed');
+  expiry=Date.now()+1000*(Number(data.expires_in||600)-120);
+  return cachedToken=data.access_token;
+}
 async function gql(query, variables = {}) {
-  if (!SHOP || !TOKEN) {
+  if (!SHOP) {
     throw new Error("Shopify backend not configured");
   }
 
@@ -337,7 +350,7 @@ async function gql(query, variables = {}) {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
-        "X-Shopify-Access-Token": TOKEN
+        "X-Shopify-Access-Token": await accessToken()
       },
       body: JSON.stringify({
         query,
@@ -361,126 +374,32 @@ async function gql(query, variables = {}) {
    CUSTOMER REVIEW ELIGIBILITY
 ========================================================= */
 
-async function eligible(cid, pid) {
-  const q = `
-    query($q:String!){
-      orders(
-        first:50,
-        query:$q,
-        sortKey:CREATED_AT,
-        reverse:true
-      ){
-        nodes{
-          id
-          name
-          customer{
-            id
-            firstName
-            lastName
-          }
-          fulfillments{
-            displayStatus
-            deliveredAt
-            fulfillmentLineItems(first:100){
-              nodes{
-                lineItem{
-                  product{
-                    id
-                  }
-                }
-              }
-            }
-          }
-        }
-      }
+async function eligible(cid,pid,oid='',line=''){
+  const no={eligible:false,message:'A matching delivered purchase is required.'};
+  if(!/^\d+$/.test(cid)||!/^\d+$/.test(pid)||(oid&&!/^\d+$/.test(oid))||(line&&!/^\d+$/.test(line))) return no;
+  const fields=`id name cancelledAt displayFulfillmentStatus customer{id firstName lastName}
+    fulfillments{status displayStatus deliveredAt fulfillmentLineItems(first:50){
+      nodes{lineItem{id product{id}}} pageInfo{hasNextPage endCursor}
+    }}`;
+  let after=null;
+  do{
+    const data=oid ? await gql(`query($id:ID!){order(id:$id){${fields}}}`,{id:'gid://shopify/Order/'+oid})
+      :await gql(`query($q:String!,$after:String){orders(first:3,after:$after,query:$q,sortKey:CREATED_AT,reverse:true){nodes{${fields}} pageInfo{hasNextPage endCursor}}}`,{q:'customer_id:'+cid,after});
+    for(const o of oid?[data.order]:data.orders.nodes){
+      if(!o||o.customer?.id!=='gid://shopify/Customer/'+cid||o.cancelledAt!==null||o.displayFulfillmentStatus!=='FULFILLED') continue;
+      const live=o.fulfillments.filter(f=>f.status!=='CANCELLED');
+      if(!live.length||!live.every(f=>f.displayStatus==='DELIVERED')) continue;
+      const matches=live.filter(f=>f.fulfillmentLineItems.nodes.some(n=>n.lineItem.product?.id==='gid://shopify/Product/'+pid&&(!line||n.lineItem.id==='gid://shopify/LineItem/'+line)));
+      if(!matches.length) continue;
+      const dates=matches.map(f=>f.deliveredAt).filter(Boolean).sort();
+      return {eligible:true,orderId:o.id.split('/').pop(),orderName:o.name,
+        customerName:[o.customer.firstName,o.customer.lastName].filter(Boolean).join(' '),
+        delivery:dates.length===matches.length?dates.at(-1):null};
     }
-  `;
-
-  const d = await gql(q, {
-    q: `customer_id:${cid}`
-  });
-
-  for (const o of d.orders.nodes) {
-    if (
-      String(o.customer?.id || "")
-        .split("/")
-        .pop() !== String(cid)
-    ) {
-      continue;
-    }
-
-    for (const f of o.fulfillments || []) {
-      const delivered =
-        !!f.deliveredAt ||
-        String(f.displayStatus || "")
-          .toUpperCase() === "DELIVERED";
-
-      if (!delivered) continue;
-
-      const match =
-        f.fulfillmentLineItems.nodes.some(
-          n =>
-            String(
-              n.lineItem?.product?.id || ""
-            )
-              .split("/")
-              .pop() === String(pid)
-        );
-
-      if (match) {
-        return {
-          eligible: true,
-          orderId: o.id.split("/").pop(),
-          orderName: o.name,
-          customerName: [
-            o.customer?.firstName,
-            o.customer?.lastName
-          ]
-            .filter(Boolean)
-            .join(" ")
-        };
-      }
-    }
-  }
-
-  return {
-    eligible: false,
-    message:
-      "Only customers with a delivered order can review this product."
-  };
+    after=!oid&&data.orders.pageInfo.hasNextPage?data.orders.pageInfo.endCursor:null;
+  }while(after);
+  return no;
 }
-
-/* =========================================================
-   CLOUDINARY UPLOAD
-========================================================= */
-
-function uploadCloud(
-  file,
-  resource_type = "image"
-) {
-  return new Promise(
-    (resolve, reject) => {
-      const s =
-        cloudinary.uploader.upload_stream(
-          {
-            folder: "kartwalk-reviews",
-            resource_type
-          },
-          (e, r) =>
-            e
-              ? reject(e)
-              : resolve(r.secure_url)
-        );
-
-      s.end(file.buffer);
-    }
-  );
-}
-
-/* =========================================================
-   PDF ACCESS HELPERS
-========================================================= */
-
 function weekKey() {
   /*
    * Weekly free allowance resets Monday.
@@ -1355,6 +1274,97 @@ app.get(
 /* =========================================================
    EXISTING CUSTOMER REVIEWS
 ========================================================= */
+const reviewHost='https://kartwalk-customer-reviews.onrender.com';
+const mediaPath='/review-media/';
+const types=['image/jpeg','image/png','image/webp','video/mp4','video/webm','video/quicktime'];
+function moderator(req){
+  const password=process.env.REVIEW_ADMIN_PASSWORD;
+  if(!password||password.length<20) return false;
+  const expected='Basic '+Buffer.from('admin:'+password).toString('base64');
+  const header=req.get('authorization')||'';
+  const hash=s=>crypto.createHash('sha256').update(s).digest();
+  return crypto.timingSafeEqual(hash(expected),hash(header));
+}
+app.get('/review-media/:key',async(req,res)=>{
+  res.set({'Cache-Control':'private, no-store','X-Content-Type-Options':'nosniff','Content-Security-Policy':"default-src 'none'; media-src 'self'; sandbox"});
+  if(!/^[a-f0-9-]{36}$/.test(req.params.key))return res.sendStatus(404);
+  const {rows:[file]}=await pool.query('SELECT m.mime,m.payload FROM kw_review_media m JOIN reviews r ON r.id=m.review_id WHERE m.key=$1 AND (r.approved IS TRUE OR $2)',[req.params.key,moderator(req)]);
+  if(!file||!types.includes(file.mime))return res.sendStatus(404);
+  const n=file.payload.length, range=req.range(n);
+  res.set('Accept-Ranges','bytes').type(file.mime);
+  if(range===-1)return res.set('Content-Range','bytes */'+n).sendStatus(416);
+  if(Array.isArray(range)&&range.type==='bytes'){
+    const {start,end}=range[0];
+    return res.status(206).set('Content-Range','bytes '+start+'-'+end+'/'+n).send(file.payload.subarray(start,end+1));
+  }
+  res.send(file.payload);
+});
+app.use('/moderate',(req,res,next)=>{
+  res.set({'Cache-Control':'no-store','X-Frame-Options':'DENY','Referrer-Policy':'no-referrer','Content-Security-Policy':"default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' https://res.cloudinary.com; media-src 'self' https://res.cloudinary.com; frame-ancestors 'none'; base-uri 'none'"});
+  if(!moderator(req))return res.set('WWW-Authenticate','Basic realm="KartWalk reviews"').sendStatus(401);
+  next();
+});
+app.get('/moderate/list',async(req,res)=>{
+  const {rows}=await pool.query('SELECT id,product_id,customer_name,rating,title,review,images,video,delivery_time FROM reviews WHERE approved IS NOT TRUE AND rejected_at IS NULL ORDER BY id DESC');
+  res.json(rows);
+});
+app.post('/moderate/:id',async(req,res)=>{
+  if(req.get('origin')!==reviewHost||req.get('X-Review-Action')!=='1'||!/^\d+$/.test(req.params.id)||typeof req.body?.approve!=='boolean')return res.sendStatus(403);
+  let delivery=null;
+  if(req.body.approve){
+    const {rows:[row]}=await pool.query('SELECT customer_id,product_id,order_id FROM reviews WHERE id=$1 AND approved IS NOT TRUE AND rejected_at IS NULL',[req.params.id]);
+    if(!row)return res.sendStatus(409);
+    const proof=await eligible(row.customer_id,row.product_id,row.order_id);
+    if(!proof.eligible||proof.orderId!==row.order_id)return res.sendStatus(422);
+    delivery=proof.delivery;
+  }
+  const {rowCount}=await pool.query('UPDATE reviews SET approved=$2,delivery_time=COALESCE($3,delivery_time),rejected_at=CASE WHEN $2 THEN NULL ELSE NOW() END WHERE id=$1 AND approved IS NOT TRUE AND rejected_at IS NULL',[req.params.id,req.body.approve,delivery]);
+  res.sendStatus(rowCount?200:409);
+});
+app.get('/moderate',(_,res)=>res.send(`<!doctype html><meta name="viewport" content="width=device-width,initial-scale=1"><title>KartWalk reviews</title>
+<style>body{max-width:760px;margin:32px auto;padding:0 16px;font:16px/1.5 system-ui;color:#152036;background:#f5f6fa}article{background:white;padding:20px;margin:16px 0;border-radius:16px;box-shadow:0 3px 14px #1622450a;overflow-wrap:anywhere}button{background:#174ad2;color:white;padding:13px 18px;border:0;border-radius:10px;font-weight:bold;margin:5px;cursor:pointer}button:last-of-type:not(:first-of-type){background:#861936}img,video{max-width:100%;max-height:300px}p{white-space:pre-wrap}</style>
+<h1>KartWalk · Pending reviews</h1><button id="alerts">Enable browser alerts</button><p id="status"></p><main></main>
+<script>
+const main=document.querySelector('main'),msg=document.querySelector('#status');
+let last=null,busy=false;
+document.querySelector('#alerts').onclick=async e=>{
+ e.target.textContent=('Notification' in window && await Notification.requestPermission()==='granted')?'Alerts enabled while open':'Allow notifications in browser settings';
+};
+async function refresh(){
+ if(busy)return;
+ busy=true;
+ try{
+ const response=await fetch('/moderate/list');if(!response.ok)throw Error();
+ const rows=await response.json(),ids=rows.map(r=>r.id);
+ msg.textContent=rows.length+' awaiting your decision';
+ if(JSON.stringify(ids)===JSON.stringify(last))return;
+ if(last&&ids.some(id=>!last.includes(id))&&window.Notification?.permission==='granted'){
+ try{new Notification('KartWalk · New review awaiting approval')}catch{}
+ }
+ last=ids;main.replaceChildren();
+ for(const r of rows){
+ const card=document.createElement('article');main.append(card);
+ function add(tag,t){const el=document.createElement(tag);el.textContent=t;card.append(el);return el}
+ add('strong',r.customer_name+' · '+'★'.repeat(r.rating));
+ const a=add('p','Product '+r.product_id+(r.delivery_time?' · Delivered '+new Date(r.delivery_time).toLocaleDateString('en-IN',{timeZone:'Asia/Kolkata'}):''));
+ const link=add('a','Open product in Shopify');link.href='https://admin.shopify.com/store/93ce53/products/'+encodeURIComponent(r.product_id);link.target='_blank';link.rel='noopener';
+ add('h3',r.title);add('p',r.review);
+ for(const url of r.images||[])add('img','').src=url;
+ if(r.video){const video=add('video','');video.controls=true;video.src=r.video}
+ add('hr','');
+ for(const approve of [true,false]){
+ const label=approve?'Approve':'Disapprove';
+ add('button',label).onclick=async()=>{
+ if(!confirm(label+' this review?'))return;
+ try{const result=await fetch('/moderate/'+r.id,{method:'POST',headers:{'Content-Type':'application/json','X-Review-Action':'1'},body:JSON.stringify({approve})});if(!result.ok)throw Error();card.remove();await refresh()}catch{alert('Decision not confirmed. Refresh to check.')}
+ };
+ }
+ }
+ }catch{msg.textContent='Unable to load reviews. Retrying…'}finally{busy=false}
+}
+refresh();setInterval(refresh,30000);
+</script>`));
+
 
 app.get(
   "/eligibility",
@@ -1417,6 +1427,7 @@ app.get(
 app.get(
   "/reviews",
   async (req, res) => {
+    res.set("Cache-Control","no-store");
     try {
       if (!pool) {
         return res.json({
@@ -1440,7 +1451,7 @@ app.get(
             customer_name,
             images,
             video,
-            created_at
+            delivery_time,created_at
           FROM reviews
           WHERE product_id=$1
             AND approved=TRUE
@@ -1453,12 +1464,8 @@ app.get(
         reviews: r.rows.map(
           x => ({
             ...x,
-            date:
-              new Date(
-                x.created_at
-              ).toLocaleDateString(
-                "en-IN"
-              )
+            date:x.delivery_time?'Delivered '+new Date(x.delivery_time).toLocaleDateString('en-IN',{timeZone:'Asia/Kolkata',day:'numeric',month:'short',year:'numeric'}):'',
+            delivery_label:x.delivery_time?'Delivered '+new Date(x.delivery_time).toLocaleDateString('en-IN',{timeZone:'Asia/Kolkata',day:'numeric',month:'short',year:'numeric'}):''
           })
         )
       });
@@ -1474,6 +1481,11 @@ app.get(
 
 app.post(
   "/submit",
+  async (req,res,next)=>{
+    if(!validProxy(req)||req.query.shop!==SHOP||!/^\d+$/.test(customerId(req))||!(Math.abs(Date.now()/1000-Number(req.query.timestamp))<300))return res.status(401).json({success:false});
+    if(!pool||!await reviewReady)return res.status(503).json({success:false});
+    next();
+  },
 
   upload.fields([
     {
@@ -1528,10 +1540,7 @@ app.post(
         );
 
       const check =
-        await eligible(
-          cid,
-          pid
-        );
+        await eligible(cid,pid,String(req.body.order_id||''),String(req.body.line_item_id||''));
 
       if (!check.eligible) {
         return res
@@ -1576,33 +1585,21 @@ app.post(
           });
       }
 
-      const images = [];
-
-      for (
-        const f of
-        req.files?.images || []
-      ) {
-        images.push(
-          await uploadCloud(
-            f,
-            "image"
-          )
-        );
+      const files=[...(req.files?.images||[]),...(req.files?.video||[])];
+      if(files.reduce((n,f)=>n+f.size,0)>50*1024*1024||files.some(f=>!types.includes(f.mimetype)||!f.size||f.mimetype.split('/')[0]!== (f.fieldname==='images'?'image':'video')))return res.status(400).json({success:false,message:'Use JPEG, PNG, WebP, MP4, MOV or WebM up to 50 MB total.'});
+      for(const f of files){
+        const h=f.buffer.subarray(0,12);
+        const ok={'image/jpeg':h.toString('hex').startsWith('ffd8ff'),'image/png':h.toString('hex').startsWith('89504e470d0a1a0a'),'image/webp':h.toString('ascii',0,4)==='RIFF'&&h.toString('ascii',8)==='WEBP','video/webm':h.toString('hex').startsWith('1a45dfa3'),'video/mp4':h.toString('ascii',4,8)==='ftyp','video/quicktime':h.toString('ascii',4,8)==='ftyp'};
+        if(!ok[f.mimetype])return res.status(400).json({success:false,message:'Invalid file type.'});
       }
-
-      let video = null;
-
-      if (
-        req.files?.video?.[0]
-      ) {
-        video =
-          await uploadCloud(
-            req.files.video[0],
-            "video"
-          );
-      }
-
-      await pool.query(
+      const media=files.map(f=>({...f,key:crypto.randomUUID()}));
+      const urls=media.map(f=>reviewHost+mediaPath+f.key);
+      const video=req.files?.video?.length?urls.pop():null;
+      const images=urls;
+      const client=await pool.connect();
+      try{
+      await client.query('BEGIN');
+      const result=await client.query(
         `
         INSERT INTO reviews(
           product_id,
@@ -1613,13 +1610,13 @@ app.post(
           review,
           customer_name,
           images,
-          video
+          video,delivery_time,approved
         )
 
         VALUES(
           $1,$2,$3,$4,$5,
-          $6,$7,$8,$9
-        )
+          $6,$7,$8,$9,$10,FALSE
+        ) RETURNING id
         `,
         [
           pid,
@@ -1631,9 +1628,12 @@ app.post(
           check.customerName ||
             "KartWalk Customer",
           JSON.stringify(images),
-          video
+          video,check.delivery
         ]
       );
+      for(const file of media)await client.query('INSERT INTO kw_review_media(key,review_id,mime,payload) VALUES($1,$2,$3,$4)',[file.key,result.rows[0].id,file.mimetype,file.buffer]);
+      await client.query('COMMIT');
+      }catch(err){await client.query('ROLLBACK');throw err}finally{client.release()}
 
       res.json({
         success: true,
@@ -1674,3 +1674,4 @@ app.listen(
       `KartWalk Reviews + PDF Access running on ${PORT}`
     )
 );
+
