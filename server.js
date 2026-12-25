@@ -205,8 +205,8 @@ async function init() {
 
   await pool.query(`
     ALTER TABLE reviews ADD COLUMN IF NOT EXISTS rejected_at TIMESTAMPTZ,
-      ADD COLUMN IF NOT EXISTS delivery_time TIMESTAMPTZ;
-    CREATE TABLE IF NOT EXISTS kw_review_media(
+      ADD COLUMN IF NOT EXISTS delivery_time TIMESTAMPTZ`);
+  await pool.query(`CREATE TABLE IF NOT EXISTS kw_review_media(
       key TEXT PRIMARY KEY, review_id BIGINT REFERENCES reviews(id) ON DELETE CASCADE,
       mime TEXT NOT NULL, payload BYTEA NOT NULL
     )`);
@@ -256,7 +256,19 @@ async function init() {
   `);
 }
 
-const reviewReady=init().then(()=>true).catch(()=>{console.error("Review initialization failed");return false});
+let initialization;
+function initializeReviews(){
+  if(!initialization) initialization=init().then(()=>{
+    if(pool)console.log("Review database ready");
+    return Boolean(pool);
+  }).catch(err=>{
+    console.error("Review initialization failed",String(err.code||err.name).slice(0,25));
+    initialization=null;
+    return false;
+  });
+  return initialization;
+}
+initializeReviews();
 
 /* =========================================================
    SHOPIFY APP PROXY
@@ -1274,6 +1286,7 @@ app.get(
 /* =========================================================
    EXISTING CUSTOMER REVIEWS
 ========================================================= */
+gql('{shop{id}}').then(d=>console.log(d.shop.id==='gid://shopify/Shop/84790837564'?'Review shop verified':'Review shop mismatch')).catch(e=>console.error('Review shop check failed',e.message.startsWith('Check KartWalk')?'domain':'authorization'));
 const reviewHost='https://kartwalk-customer-reviews.onrender.com';
 const mediaPath='/review-media/';
 const types=['image/jpeg','image/png','image/webp','video/mp4','video/webm','video/quicktime'];
@@ -1305,6 +1318,7 @@ app.use('/moderate',(req,res,next)=>{
   next();
 });
 app.get('/moderate/list',async(req,res)=>{
+  if(!await initializeReviews())return res.sendStatus(503);
   const {rows}=await pool.query('SELECT id,product_id,customer_name,rating,title,review,images,video,delivery_time FROM reviews WHERE approved IS NOT TRUE AND rejected_at IS NULL ORDER BY id DESC');
   res.json(rows);
 });
@@ -1483,7 +1497,7 @@ app.post(
   "/submit",
   async (req,res,next)=>{
     if(!validProxy(req)||req.query.shop!==SHOP||!/^\d+$/.test(customerId(req))||!(Math.abs(Date.now()/1000-Number(req.query.timestamp))<300))return res.status(401).json({success:false});
-    if(!pool||!await reviewReady)return res.status(503).json({success:false});
+    if(!pool||!await initializeReviews())return res.status(503).json({success:false});
     next();
   },
 
